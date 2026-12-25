@@ -485,7 +485,11 @@ def _build_sql_branch(params, rule):
     try:
         df_errors = spark.sql(rule.statement)
         pk_cols, rule.quarantinable = _pk_select(params, df_errors.columns)
-        return df_errors.select(*pk_cols, F.lit(rule.result_rule_id).alias("result_rule_id"))
+        return df_errors.select(
+            *pk_cols,
+            F.lit(rule.result_rule_id).alias("result_rule_id"),
+            F.lit(None).cast("string").alias("_skip_message"),
+        )
     except DQCodeError:
         raise
     except Exception as e:
@@ -521,33 +525,13 @@ def _run_dqx_rule(params, rule, df_filtered):
         pk_cols, rule.quarantinable = _pk_select(params, df_errors.columns)
         # With a single check, every failing row holds exactly one entry in _errors.
         result = F.col("_errors")[0]
-        df_failures = df_errors.select(
+        return df_errors.select(
             *pk_cols,
             F.lit(rule.result_rule_id).alias("result_rule_id"),
-            F.when(result["skipped"], result["message"]).alias("_dqx_skip_message"),
+            F.when(result["skipped"], result["message"]).alias("_skip_message"),
         )
-        skip_message = df_failures.agg(F.max("_dqx_skip_message")).first()[0]
     except Exception as e:
         _fail_rule(rule, e)
-
-    # DQX does not raise when it cannot resolve a column: it skips the check and flags every row.
-    if skip_message is not None:
-        _fail_rule(rule, f"DQX skipped the check: {skip_message}")
-
-    return df_failures.drop("_dqx_skip_message")
-
-
-def _diagnose_failure(params, rules, error):
-    for rule in rules:
-        try:
-            branches = _build_rule_branches(params, [rule])
-            if branches:
-                reduce(lambda a, b: a.unionByName(b), branches).count()
-        except DQCodeError:
-            raise
-        except Exception as e:
-            _fail_rule(rule, e)
-    raise error
 
 
 def evaluate_table(params, df_filtered):
@@ -556,19 +540,22 @@ def evaluate_table(params, df_filtered):
     dqx_rules = [r for r in rules if r.engine_type == "dqx"]
 
     counts = {}
-    try:
-        branches = _build_rule_branches(params, sql_rules)
-        branches += [_run_dqx_rule(params, r, df_filtered) for r in dqx_rules]
-        if branches:
-            params.meta.df_failures = reduce(lambda a, b: a.unionByName(b), branches).cache()
-            counts = {
-                row["result_rule_id"]: row["count"]
-                for row in params.meta.df_failures.groupBy("result_rule_id").count().collect()
-            }
-    except DQCodeError:
-        raise
-    except Exception as e:
-        _diagnose_failure(params, sql_rules, e)
+    skip_messages = {}
+    branches = _build_rule_branches(params, sql_rules)
+    branches += [_run_dqx_rule(params, r, df_filtered) for r in dqx_rules]
+    if branches:
+        params.meta.df_failures = reduce(lambda a, b: a.unionByName(b), branches).cache()
+        summary = params.meta.df_failures.groupBy("result_rule_id").agg(
+            F.count("*").alias("failed"),
+            F.max("_skip_message").alias("skip_message"),
+        ).collect()
+        counts = {row["result_rule_id"]: row["failed"] for row in summary}
+        skip_messages = {row["result_rule_id"]: row["skip_message"] for row in summary}
+
+    # DQX does not raise when it cannot resolve a column: it skips the check and flags every row.
+    for rule in dqx_rules:
+        if skip_messages.get(rule.result_rule_id) is not None:
+            _fail_rule(rule, f"DQX skipped the check: {skip_messages[rule.result_rule_id]}")
 
     params.result.table_end_timestamp = utc_now()
 
