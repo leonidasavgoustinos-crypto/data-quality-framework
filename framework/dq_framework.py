@@ -65,7 +65,7 @@ def _run_dq_for_single_table(table_rows, params, df_input):
 
     log_table_rules(params)
 
-    evaluate_table(params)
+    evaluate_table(params, df_filtered)
 
     write_quarantine(params)
     write_result_rules(params)

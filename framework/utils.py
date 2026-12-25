@@ -10,9 +10,13 @@ from datetime import datetime, timezone
 from functools import reduce
 import uuid
 from delta.tables import DeltaTable
+from databricks.labs.dqx.engine import DQEngine
+from databricks.labs.dqx.rule import CHECK_FUNC_REGISTRY
+from databricks.sdk import WorkspaceClient
 import json
 
 spark = SparkSession.builder.getOrCreate()
+dq_engine = DQEngine(WorkspaceClient())
 
 
 class DQCodeError(Exception):
@@ -371,7 +375,7 @@ def build_rule_plan(params, row, df_input):
     )
     params.config.rules.append(rule)
 
-    if rule.engine_type != "sql":
+    if rule.engine_type not in ("sql", "dqx"):
         _fail_rule(rule, f"Engine type {rule.engine_type} not supported")
 
     try:
@@ -379,12 +383,12 @@ def build_rule_plan(params, row, df_input):
             **(json.loads(row["parameters_identifiers"]) if row["parameters_identifiers"] not in (None, "") else {}),
             **(json.loads(row["parameters_values"]) if row["parameters_values"] not in (None, "") else {})
         }
-        if rule.is_reusable:
+        if rule.engine_type == "sql" and rule.is_reusable:
             rule.statement = resolve_sql_template(rule.template, rule.parameters)
     except Exception as e:
         _fail_rule(rule, f"Invalid rule parameters: {e}")
 
-    if not rule.is_reusable and df_input is not None:
+    if rule.engine_type == "sql" and not rule.is_reusable and df_input is not None:
         log_warning(f"Rule assignment {rule.rule_assignment_id} ({rule.rule_name}) is a non-reusable "
                     f"SQL rule: it reads the tables in its statement, not the provided df_input.")
 
@@ -492,8 +496,49 @@ def _build_rule_branches(params, rules):
     return [_build_sql_branch(params, r) for r in rules]
 
 
-def _diagnose_failure(params, error):
-    for rule in params.config.rules:
+def _build_dqx_check(rule):
+    function = (rule.statement or "").strip()
+    rule_type = CHECK_FUNC_REGISTRY.get(function)
+    if rule_type is None:
+        raise ValueError(f"Unknown DQX check '{function}'")
+    if rule_type != "row":
+        raise ValueError(f"DQX check '{function}' is a {rule_type}-level check; only row-level checks are supported")
+
+    arguments = dict(rule.parameters)
+    column = arguments.get("column")
+    if isinstance(column, list):
+        if len(column) != 1:
+            raise ValueError(f"DQX check '{function}' takes exactly one column, got {column}")
+        arguments["column"] = column[0]
+
+    return {"criticality": "error", "check": {"function": function, "arguments": arguments}}
+
+
+def _run_dqx_rule(params, rule, df_filtered):
+    try:
+        _, df_errors = dq_engine.apply_checks_by_metadata_and_split(df_filtered, [_build_dqx_check(rule)])
+
+        pk_cols, rule.quarantinable = _pk_select(params, df_errors.columns)
+        # With a single check, every failing row holds exactly one entry in _errors.
+        result = F.col("_errors")[0]
+        df_failures = df_errors.select(
+            *pk_cols,
+            F.lit(rule.result_rule_id).alias("result_rule_id"),
+            F.when(result["skipped"], result["message"]).alias("_dqx_skip_message"),
+        )
+        skip_message = df_failures.agg(F.max("_dqx_skip_message")).first()[0]
+    except Exception as e:
+        _fail_rule(rule, e)
+
+    # DQX does not raise when it cannot resolve a column: it skips the check and flags every row.
+    if skip_message is not None:
+        _fail_rule(rule, f"DQX skipped the check: {skip_message}")
+
+    return df_failures.drop("_dqx_skip_message")
+
+
+def _diagnose_failure(params, rules, error):
+    for rule in rules:
         try:
             branches = _build_rule_branches(params, [rule])
             if branches:
@@ -505,12 +550,15 @@ def _diagnose_failure(params, error):
     raise error
 
 
-def evaluate_table(params):
+def evaluate_table(params, df_filtered):
     rules = params.config.rules
+    sql_rules = [r for r in rules if r.engine_type == "sql"]
+    dqx_rules = [r for r in rules if r.engine_type == "dqx"]
 
     counts = {}
     try:
-        branches = _build_rule_branches(params, rules)
+        branches = _build_rule_branches(params, sql_rules)
+        branches += [_run_dqx_rule(params, r, df_filtered) for r in dqx_rules]
         if branches:
             params.meta.df_failures = reduce(lambda a, b: a.unionByName(b), branches).cache()
             counts = {
@@ -520,7 +568,7 @@ def evaluate_table(params):
     except DQCodeError:
         raise
     except Exception as e:
-        _diagnose_failure(params, e)
+        _diagnose_failure(params, sql_rules, e)
 
     params.result.table_end_timestamp = utc_now()
 
