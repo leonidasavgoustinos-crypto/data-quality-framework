@@ -212,7 +212,6 @@ def handle_execution_failure(params, exc):
                 write_step(params)
             except Exception as audit_exc:
                 print(f"Could not write failure audit ({write_step.__name__}): {audit_exc}")
-        cleanup_table(params)
         params.result.table_in_progress = False
 
     if params.result.result_id is not None:
@@ -400,13 +399,10 @@ def load_params_table_info(params, row_table):
     params.meta.catalog = row_table["catalog"]
     params.meta.schema = row_table["schema"]
     params.meta.table = row_table["table"]
-    params.meta.primary_key = row_table["primary_key"]
+    params.meta.primary_key = _parse_primary_key(row_table["primary_key"])
     params.meta.filter_field = row_table["filter_field"]
     params.meta.quarantine = row_table["quarantine"]
     params.meta.filter_field_type = row_table["filter_field_type"]
-    params.meta.pk_columns = _parse_primary_key(row_table["primary_key"])
-    params.meta.df_filtered = None
-    params.meta.df_failures = None
 
     params.result.result_table_id = str(uuid.uuid4())
     params.result.rules_evaluated = 0
@@ -474,7 +470,7 @@ def _fail_rule(rule, error):
 
 def _pk_select(params, available_columns):
 
-    pk = params.meta.pk_columns
+    pk = params.meta.primary_key
     lower = {c.lower(): c for c in available_columns}
     if pk and all(c.lower() in lower for c in pk):
         return [F.col(quote_col(lower[c.lower()])).alias(c) for c in pk], True
@@ -534,26 +530,29 @@ def _run_dqx_rule(params, rule, df_filtered):
         _fail_rule(rule, e)
 
 
-def evaluate_table(params, df_filtered):
-    rules = params.config.rules
-    sql_rules = [r for r in rules if r.engine_type == "sql"]
-    dqx_rules = [r for r in rules if r.engine_type == "dqx"]
+def prepare_rules(params, df_filtered):
+    """Combines the failing rows of all rules. Lazy: the rules run when the result is first used."""
+    sql_rules = [r for r in params.config.rules if r.engine_type == "sql"]
+    dqx_rules = [r for r in params.config.rules if r.engine_type == "dqx"]
 
-    counts = {}
-    skip_messages = {}
     branches = _build_rule_branches(params, sql_rules)
     branches += [_run_dqx_rule(params, r, df_filtered) for r in dqx_rules]
-    if branches:
-        params.meta.df_failures = reduce(lambda a, b: a.unionByName(b), branches).cache()
-        summary = params.meta.df_failures.groupBy("result_rule_id").agg(
-            F.count("*").alias("failed"),
-            F.max("_skip_message").alias("skip_message"),
-        ).collect()
-        counts = {row["result_rule_id"]: row["failed"] for row in summary}
-        skip_messages = {row["result_rule_id"]: row["skip_message"] for row in summary}
+
+    return reduce(lambda a, b: a.unionByName(b), branches).cache()
+
+
+def evaluate_table(params, df_failures):
+    rules = params.config.rules
+
+    summary = df_failures.groupBy("result_rule_id").agg(
+        F.count("*").alias("failed"),
+        F.max("_skip_message").alias("skip_message"),
+    ).collect()
+    counts = {row["result_rule_id"]: row["failed"] for row in summary}
+    skip_messages = {row["result_rule_id"]: row["skip_message"] for row in summary}
 
     # DQX does not raise when it cannot resolve a column: it skips the check and flags every row.
-    for rule in dqx_rules:
+    for rule in rules:
         if skip_messages.get(rule.result_rule_id) is not None:
             _fail_rule(rule, f"DQX skipped the check: {skip_messages[rule.result_rule_id]}")
 
@@ -567,7 +566,7 @@ def evaluate_table(params, df_filtered):
 
     for rule in rules:
         if rule.quarantine_flag and rule.rows_failed > 0 and not rule.quarantinable:
-            _fail_rule(rule, f"Primary key columns {params.meta.pk_columns} not found in the rule output; "
+            _fail_rule(rule, f"Primary key columns {params.meta.primary_key} not found in the rule output; "
                              f"rows cannot be quarantined")
 
     summarize_table(params)
@@ -594,25 +593,22 @@ def summarize_table(params):
         result.table_status = PASS
 
 
-def cleanup_table(params):
-    for df in (params.meta.df_failures, params.meta.df_filtered):
-        if df is not None:
-            try:
-                df.unpersist()
-            except Exception:
-                pass
-    params.meta.df_failures = None
-    params.meta.df_filtered = None
+def release(df):
+    if df is not None:
+        try:
+            df.unpersist()
+        except Exception:
+            pass
 
 
-def _quarantine_df(params, quarantine_rules):
-    pk = params.meta.pk_columns
+def _quarantine_df(params, quarantine_rules, df_failures):
+    pk = params.meta.primary_key
 
     rule_meta = spark.createDataFrame(
         [(r.result_rule_id, r.category) for r in quarantine_rules],
         "result_rule_id string, category string"
     )
-    base = params.meta.df_failures.join(F.broadcast(rule_meta), "result_rule_id", "inner")
+    base = df_failures.join(F.broadcast(rule_meta), "result_rule_id", "inner")
 
     return base.select(
         *[F.col(quote_col(c)) for c in pk],
@@ -624,7 +620,7 @@ def _quarantine_df(params, quarantine_rules):
     )
 
 
-def write_quarantine(params):
+def write_quarantine(params, df_failures):
 
     table = params.meta.quarantine
     current_project = params.meta.project_id
@@ -636,7 +632,7 @@ def write_quarantine(params):
 
     if not spark.catalog.tableExists(table):
         if quarantine_rules:
-            _quarantine_df(params, quarantine_rules).write.format("delta").mode("overwrite").saveAsTable(table)
+            _quarantine_df(params, quarantine_rules, df_failures).write.format("delta").mode("overwrite").saveAsTable(table)
         return
 
     existing_projects = {
@@ -650,7 +646,7 @@ def write_quarantine(params):
             DeltaTable.forName(spark, table).delete(F.col("project_id").eqNullSafe(F.lit(current_project)))
         return
 
-    writer = _quarantine_df(params, quarantine_rules).write.format("delta").mode("overwrite")
+    writer = _quarantine_df(params, quarantine_rules, df_failures).write.format("delta").mode("overwrite")
 
     if existing_projects <= {current_project}:
         writer.option("overwriteSchema", "true").saveAsTable(table)

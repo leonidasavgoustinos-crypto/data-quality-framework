@@ -55,26 +55,30 @@ def _run_dq_for_single_table(table_rows, params, df_input):
 
     df_filtered = filter_by_filter_field(params, df_input)
 
-    df_filtered.cache()
-    if df_input is None:
-        params.meta.df_filtered = df_filtered
+    df_failures = None
 
-    params.result.rows_evaluated = df_filtered.count()
+    try:
+        df_filtered.cache()
+        params.result.rows_evaluated = df_filtered.count()
+        df_filtered.createOrReplaceTempView("df_filtered_by_filter_field")
 
-    df_filtered.createOrReplaceTempView("df_filtered_by_filter_field")
+        log_table_rules(params)
 
-    log_table_rules(params)
+        df_failures = prepare_rules(params, df_filtered)
+        evaluate_table(params, df_failures)
 
-    evaluate_table(params, df_filtered)
+        write_quarantine(params, df_failures)
+        write_result_rules(params)
+        write_result_table(params)
 
-    write_quarantine(params)
-    write_result_rules(params)
-    write_result_table(params)
+        for rule in params.config.rules:
+            log_rule_results(params, rule)
+        log_table_results(params)
 
-    for rule in params.config.rules:
-        log_rule_results(params, rule)
-    log_table_results(params)
+    finally:
+        release(df_failures)
+        if df_input is None:
+            release(df_filtered)
 
-    cleanup_table(params)
     params.result.table_in_progress = False
     

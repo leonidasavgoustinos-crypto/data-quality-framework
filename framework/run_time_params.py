@@ -10,20 +10,18 @@ class Meta:
     schema: Any = None
     table: Any = None
     quarantine: Any = None
-    primary_key: Any = None
+    primary_key: list = field(default_factory=list)
     filter_field: Any = None
     filter_field_type: Any = None
     job_id: Any = None
     full_table_name: Any = None
-    pk_columns: list = field(default_factory=list)
-    df_filtered: Any = None
-    df_failures: Any = None
 
 @dataclass
 class Config:
     apply_at: Any = None
     run_mode: Any = None
     filter_values: Any = None
+    full_scan: bool = False
     rules: list = field(default_factory=list)
 
 @dataclass
